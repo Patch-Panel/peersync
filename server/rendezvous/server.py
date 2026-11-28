@@ -1,9 +1,12 @@
 import argparse
+import os
 import socket
 import threading
 import time
 
 from flask import Flask, jsonify, request
+
+from relay_token import make_token   # NEW: same file as in server/relay/ (copy it here)
 
 app = Flask(__name__)
 
@@ -13,6 +16,14 @@ _lock = threading.Lock()
 
 TTL_SECONDS = 60
 CLEANUP_INTERVAL_SECONDS = 15
+
+# --- NEW: relay tokens ------------------------------------------------------
+# Same secret as the relay's RELAY_TOKEN_SECRET (set it in the environment).
+RELAY_TOKEN_SECRET = os.environ.get("RELAY_TOKEN_SECRET", "")
+PAIR_TTL_SECONDS = 60      # how long the 2nd peer has to ask after the 1st
+TOKEN_TTL_SECONDS = 120    # how long a token itself stays valid at the relay
+# sorted (peer_a, peer_b) -> {"first": peer_id, "token": bytes, "created": float}
+_pairs: dict[tuple, dict] = {}
 
 
 @app.post("/register")
@@ -50,6 +61,33 @@ def list_peers():
     return jsonify(snapshot), 200
 
 
+@app.post("/relay-token")
+def relay_token():
+    if not RELAY_TOKEN_SECRET:
+        return jsonify(error="relay tokens are not configured on this server"), 503
+
+    body = request.get_json(silent=True) or {}
+    me, target = body.get("peer_id"), body.get("target_id")
+    if not isinstance(me, str) or not isinstance(target, str) or not me or not target or me == target:
+        return jsonify(error="peer_id and target_id (two different strings) are required"), 400
+
+    now = time.time()
+    key = tuple(sorted((me, target)))
+    with _lock:
+        if me not in _peers or target not in _peers:      # only registered peers get tickets
+            return jsonify(error="both peers must be registered (and online)"), 404
+
+        entry = _pairs.get(key)
+        if entry and now - entry["created"] < PAIR_TTL_SECONDS and entry["first"] != me:
+            token = entry["token"]                         # 2nd peer: same ticket as the 1st
+            del _pairs[key]
+        else:                                              # 1st peer (or a retry): fresh ticket
+            token = make_token(RELAY_TOKEN_SECRET.encode(), ttl=TOKEN_TTL_SECONDS)
+            _pairs[key] = {"first": me, "token": token, "created": now}
+
+    return jsonify(token=token.hex(), expires_in=TOKEN_TTL_SECONDS), 200
+
+
 def _cleanup_loop():
     """Background thread: evict entries older than TTL_SECONDS."""
     while True:
@@ -59,6 +97,9 @@ def _cleanup_loop():
             expired = [pid for pid, v in _peers.items() if v["last_seen"] < cutoff]
             for pid in expired:
                 del _peers[pid]
+            stale = [k for k, v in _pairs.items() if v["created"] < cutoff]   # NEW
+            for k in stale:
+                del _pairs[k]
 
 
 def _stun_reflector_loop(host: str, port: int):
