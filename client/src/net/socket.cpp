@@ -11,6 +11,8 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 
 namespace net {
 
@@ -173,27 +175,45 @@ std::string formatHostPort(const std::string& host, const std::string& port) {
     return "[" + host + "]:" + port;
 }
 
+
 std::string thisGlobalIpv6() {
-    // Walk AF_INET6 interfaces and return the first non-link-local address.
-    addrinfo hints{};
-    hints.ai_family = AF_INET6;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* res = nullptr;
-    if (getaddrinfo(nullptr, "80", &hints, &res) != 0) return {};
+    ifaddrs* interfaces = nullptr;
+
+    if (getifaddrs(&interfaces) == -1) {
+        return {};
+    }
+
     std::string found;
-    for (addrinfo* ai = res; ai; ai = ai->ai_next) {
-        auto* in6 = reinterpret_cast<sockaddr_in6*>(ai->ai_addr);
-        if (in6->sin6_addr.s6_addr[0] == 0xfe &&
-            (in6->sin6_addr.s6_addr[1] & 0xc0) == 0x80) {
-            continue;  // skip link-local fe80::
-        }
+
+    for (ifaddrs* iface = interfaces; iface; iface = iface->ifa_next) {
+        if (!iface->ifa_addr) continue;
+        if (iface->ifa_addr->sa_family != AF_INET6) continue;
+
+        // Ignore interfaces that are down or loopback.
+        if (!(iface->ifa_flags & IFF_UP)) continue;
+        if (iface->ifa_flags & IFF_LOOPBACK) continue;
+
+        auto* addr = reinterpret_cast<sockaddr_in6*>(iface->ifa_addr);
+        const in6_addr& ip = addr->sin6_addr;
+
+        // Ignore loopback, link-local, unspecified and multicast addresses.
+        if (IN6_IS_ADDR_LOOPBACK(&ip)) continue;
+        if (IN6_IS_ADDR_LINKLOCAL(&ip)) continue;
+        if (IN6_IS_ADDR_UNSPECIFIED(&ip)) continue;
+        if (IN6_IS_ADDR_MULTICAST(&ip)) continue;
+
+        // Keep only IPv6 global-unicast addresses (2000::/3).
+        if ((ip.s6_addr[0] & 0xE0) != 0x20) continue;
+
         char buf[INET6_ADDRSTRLEN];
-        if (inet_ntop(AF_INET6, &in6->sin6_addr, buf, sizeof(buf))) {
+
+        if (inet_ntop(AF_INET6, &ip, buf, sizeof(buf))) {
             found = buf;
             break;
         }
     }
-    freeaddrinfo(res);
+
+    freeifaddrs(interfaces);
     return found;
 }
 

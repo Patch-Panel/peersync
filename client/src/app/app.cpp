@@ -405,7 +405,9 @@ int cmdStart(int argc, char** argv) {
         ? std::getenv("PEERSYNC_LISTEN_PORT")
         : "5000";
     cfg.register_host = net::thisGlobalIpv6();
-    if (cfg.register_host.empty()) cfg.register_host = "::1";
+std::cout << "[debug] advertised IPv6: " << cfg.register_host << '\n';
+
+if (cfg.register_host.empty()) cfg.register_host = "::1";
     cfg.relay_host = std::getenv("PEERSYNC_RELAY_HOST")
         ? std::getenv("PEERSYNC_RELAY_HOST")
         : "::1";
