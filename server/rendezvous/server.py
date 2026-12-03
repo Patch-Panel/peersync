@@ -1,67 +1,12 @@
-"""
-PeerSync Rendezvous Server
----------------------------
-Minimal, self-hostable peer discovery service.
-
-Design constraints (from threat model, Section 5 of the report):
-  - Stores ONLY transient connection metadata: peer_id -> (ip, port, last_seen)
-  - NEVER sees file content, encryption keys, or file metadata
-  - Compromise of this server must not expose synchronised data
-  - Entries expire automatically (default: 60s) so stale peers vanish
-    without needing an explicit "goodbye" message (handles crashes,
-    laptop sleep, network drops, etc.)
-
-HTTP endpoints (metadata store):
-  POST /register   { "peer_id": "...", "port": 5000 }
-      -> registers the caller. IP is taken from the request itself
-         (request.remote_addr), NOT from the client-supplied body.
-         This matters: if you trusted a client-supplied IP, any peer
-         could register spoofed entries and redirect connections
-         elsewhere.
-      -> "port" should be the peer's PUBLIC UDP port as learned from
-         the STUN-style reflector below, not an arbitrary local port
-         — see NAT_TRAVERSAL note.
-
-  GET  /peer/<peer_id>
-      -> returns {"peer_id", "ip", "port", "last_seen"} or 404 if
-         unknown / expired.
-
-  GET  /peers
-      -> debug/testing endpoint listing all currently live peers.
-
-UDP endpoint (STUN-style address reflector, NAT_TRAVERSAL):
-  Any UDP packet sent to --stun-port gets a reply containing the
-  ip:port the packet APPEARED to come from, as seen from outside the
-  sender's NAT. A client can't know its own public address any other
-  way — its own OS only knows its private LAN address. This is the
-  same trick STUN/WebRTC use. The client must send this UDP probe
-  from the *same local socket* it intends to use for the peer-to-peer
-  hole-punch attempt (see punch_client.py), otherwise the NAT hands
-  out a different public port for each socket and the discovered
-  address is useless.
-
-Run:
-    pip install flask
-    python3 rendezvous_server.py --port 8000 --stun-port 8001
-
-Client integration (matches Phase 2 of the implementation plan):
-    1. Open a UDP socket, probe --stun-port to learn your public
-       ip:port, then POST /register with that public port.
-       Re-register every ~30s (must beat the 60s TTL).
-    2. Before attempting to reach a group peer, GET /peer/<id> to
-       fetch its current public ip:port.
-    3. UDP hole-punch to that address for ~10s (see punch_client.py);
-       on failure, fall back to the relay server. The rendezvous
-       server plays no part in that decision — it only ever hands
-       out addresses.
-"""
-
 import argparse
+import os
 import socket
 import threading
 import time
 
 from flask import Flask, jsonify, request
+
+from relay_token import make_token   # NEW: same file as in server/relay/ (copy it here)
 
 app = Flask(__name__)
 
@@ -71,6 +16,14 @@ _lock = threading.Lock()
 
 TTL_SECONDS = 60
 CLEANUP_INTERVAL_SECONDS = 15
+
+# --- NEW: relay tokens ------------------------------------------------------
+# Same secret as the relay's RELAY_TOKEN_SECRET (set it in the environment).
+RELAY_TOKEN_SECRET = os.environ.get("RELAY_TOKEN_SECRET", "")
+PAIR_TTL_SECONDS = 60      # how long the 2nd peer has to ask after the 1st
+TOKEN_TTL_SECONDS = 120    # how long a token itself stays valid at the relay
+# sorted (peer_a, peer_b) -> {"first": peer_id, "token": bytes, "created": float}
+_pairs: dict[tuple, dict] = {}
 
 
 @app.post("/register")
@@ -108,6 +61,40 @@ def list_peers():
     return jsonify(snapshot), 200
 
 
+@app.post("/relay-token")
+def relay_token():
+    """
+    A peer asks for a relay ticket to talk to another peer.
+    Body: {"peer_id": "<me>", "target_id": "<them>"}
+    Both peers of a pair get the SAME token (same session id): the first to ask
+    creates it, the second to ask receives the same one, then the pair is forgotten
+    so a later reconnect gets a brand-new token.
+    """
+    if not RELAY_TOKEN_SECRET:
+        return jsonify(error="relay tokens are not configured on this server"), 503
+
+    body = request.get_json(silent=True) or {}
+    me, target = body.get("peer_id"), body.get("target_id")
+    if not isinstance(me, str) or not isinstance(target, str) or not me or not target or me == target:
+        return jsonify(error="peer_id and target_id (two different strings) are required"), 400
+
+    now = time.time()
+    key = tuple(sorted((me, target)))
+    with _lock:
+        if me not in _peers or target not in _peers:      # only registered peers get tickets
+            return jsonify(error="both peers must be registered (and online)"), 404
+
+        entry = _pairs.get(key)
+        if entry and now - entry["created"] < PAIR_TTL_SECONDS and entry["first"] != me:
+            token = entry["token"]                         # 2nd peer: same ticket as the 1st
+            del _pairs[key]
+        else:                                              # 1st peer (or a retry): fresh ticket
+            token = make_token(RELAY_TOKEN_SECRET.encode(), ttl=TOKEN_TTL_SECONDS)
+            _pairs[key] = {"first": me, "token": token, "created": now}
+
+    return jsonify(token=token.hex(), expires_in=TOKEN_TTL_SECONDS), 200
+
+
 def _cleanup_loop():
     """Background thread: evict entries older than TTL_SECONDS."""
     while True:
@@ -117,14 +104,13 @@ def _cleanup_loop():
             expired = [pid for pid, v in _peers.items() if v["last_seen"] < cutoff]
             for pid in expired:
                 del _peers[pid]
+            stale = [k for k, v in _pairs.items() if v["created"] < cutoff]   # NEW
+            for k in stale:
+                del _pairs[k]
 
 
 def _stun_reflector_loop(host: str, port: int):
-    """
-    Minimal STUN-style reflector: reply to every UDP packet with the
-    sender's own (ip, port) as seen from outside their NAT. This is
-    how a peer discovers its own public address before hole-punching.
-    """
+    
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((host, port))
     print(f" * STUN reflector listening on udp://{host}:{port}")
