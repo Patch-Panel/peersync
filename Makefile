@@ -17,7 +17,7 @@ format:
 # Configure and build the project
 build:
 	@echo "Configuring project..."
-	@cmake -S . -B build
+	@cmake -S . -B build -DPEERSYNC_TESTS=OFF
 	@echo "Compiling..."
 	@cmake --build build
 	@echo "Build complete!"
