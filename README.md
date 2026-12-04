@@ -42,7 +42,7 @@ and `clang-format` (for `make format`). Python 3 with `flask` and `pynacl` only
 for the servers.
 
 ```sh
-cmake -S . -B build -DPEERSYNC_TESTS=ON
+cmake -S . -B build -DPEERSYNC_TESTS=OFF
 cmake --build build
 # OR simply:  make build
 ```
