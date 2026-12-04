@@ -9,7 +9,7 @@ end-to-end encrypted IPv6 connection, coordinated by a tiny self-hosted
 > up yet: the rendezvous registry does not issue the relay session tokens the
 > relay requires (that was out of scope for this iteration). The default and
 > tested path is **direct IPv6**. Run the relay server only if you want the
-> transport running; set `PEERSYNC_RELAY_*` so peers can find it when the
+> transport running; set `RELAY_HOST`/`RELAY_PORT` so peers can find it when the
 > token endpoint exists. It cannot read your file contents.
 
 ## What is in this repository
@@ -31,165 +31,199 @@ end-to-end encrypted IPv6 connection, coordinated by a tiny self-hosted
   this iteration (optional, see setup notes).
 - **End-to-end test** (`server/rendezvous/test_basic_flow.sh`): a built-in
   demonstration of the full register/discover/connect/sync flow on localhost.
+- **Setup driver** (`scripts/setup.sh` + `peersync.conf`): fills the manual
+  CLI sequence with a config file and `make` targets. This is the normal way to
+  set up and run a peer.
 
 ## Building
 
-Requirements: a C++23 compiler, CMake, `libsodium`, `sqlite3`, `libm`, Threads.
-Python 3 with `flask` and `pynacl` only for the servers.
+Requirements: a C++23 compiler, CMake, `libsodium`, `sqlite3`, `libm`, Threads,
+and `clang-format` (for `make format`). Python 3 with `flask` and `pynacl` only
+for the servers.
 
 ```sh
 cmake -S . -B build -DPEERSYNC_TESTS=ON
 cmake --build build
-./server/rendezvous/test_basic_flow.sh   # register->connect->sync demo
+# OR simply:  make build
 ```
 
-`build/client/peersync` is the CLI binary.
+`build/client/peersync` is the CLI binary. The `make` targets `setup`, `start`,
+`stop`, `status`, `reset` wrap `scripts/setup.sh`.
 
 ---
 
-## Part 1 — run the rendezvous (and relay) on your AWS server
+## Part 1 — run the rendezvous on your AWS VM
 
-The rendezvous is a small HTTP service on **IPv6 only**. The relay is a
-separate IPv6 TCP service. Both are single files with no storage.
+The rendezvous is a small HTTP service on **IPv6 only**. It has no storage and
+never sees file contents, hashes, or private keys.
 
-### 1.1 Rendezvous server
+### 1.1 Prepare the server
 
 ```sh
-# on the AWS server (needs IPv6; bind to the machine's IPv6 address)
+# on the AWS VM
+sudo apt-get update && sudo apt-get install -y python3-venv   # if needed
 python3 -m venv .peerenv
 source .peerenv/bin/activate
 pip install flask pynacl
-
-# start, binding to a chosen IPv6 address, e.g. 2600:1f18:xx::1
-nohup python3 server/rendezvous/rendezvous.py \
-    --host 2600:1f18:xxxx:xxxx:xxxx:xxxx:xxxx:xxxx --port 8000 \
-    > rendezvous.log 2>&1 &
-
-# verify it answers
-curl -g http://[2600:1f18:xxxx:...:8000/]
 ```
 
-Notes:
+### 1.2 Start the rendezvous, bound to a global IPv6 address
 
-- Bind `--host` must be an **IPv6** address the peers can reach (global
-  unicast). If you only have a link-local address, the direct path will not
-  work — use the relay.
-- HTTP only, no TLS. It never sees file contents, hashes, or private keys, so
-  it does not need to be trusted for confidentiality — only for availability.
-  If you expose it to the internet on a public IPv6 address, the Ed25519
-  signatures on every request still protect you against impersonation.
-
-### 1.2 Relay server (optional for now)
+The VM must have a **public, global IPv6 address** (usually the default on AWS
+and home gateways). Use it in the `--host` argument:
 
 ```sh
-source .peerenv/bin/activate   # reuse the venv, or pip install nothing extra
-# relay needs no external packages
-nohup python3 server/relay/relay.py \
-    --host 2600:1f18:xxxx:xxxx:xxxx:xxxx:xxxx:xxxx --port 9000 \
-    > relay.log 2>&1 &
+RDV_IP64=2600:1f18:xxxx:xxxx:xxxx:xxxx:xxxx:xxxx   # <- yours, no brackets
+
+nohup python3 server/rendezvous/rendezvous.py \
+    --host "$RDV_IP64" --port 8000 \
+    > rendezvous.log 2>&1 &
 ```
 
-- The relay pairs two connections that present the same signed session token.
-- Its token is `HMAC(PEERSYNC_SERVER_SECRET, <payload>)`. The rendezvous does
-  **not** issue these tokens in this iteration, so the relay will not be used
-  today. Keep `PEERSYNC_SERVER_SECRET` consistent on both machines when you do
-  wire it up.
+> `--host` is the *bind* address on the server side. It is **not** hardcoded to
+> `localhost`. Peers connect to this address (the value you will put into
+> `RDV_HOST` below), so it must be a global unicast IPv6 the peers can reach.
 
-### 1.3 Security group / security groups (AWS)
+Verify it answers:
 
-If you run the servers on AWS and want peers on the public internet to reach
-them, allow inbound IPv6 to only the two service ports:
+```sh
+curl -g "http://[$RDV_IP64]:8000/"
+```
+
+### 1.3 Security group
+
+Allow inbound TCP to only the service port from wherever your peers run:
 
 - TCP 8000 — rendezvous (Flask)
-- TCP 9000 — relay (if used)
 
-## Part 2 — set up two peers
-
-Do this once per machine. Replace `<RDV_IPV6>` with the IPv6 address of your
-rendezvous server and `<PEER_B_FINGERPRINT>` with the other peer's public key.
-
-```sh
-# --- Machine A ----------------------------------------------------
-export PEERSYNC_RENDEZVOUS_HOST='<RDV_IPV6>'
-export PEERSYNC_RENDEZVOUS_PORT=8000
-
-./build/client/peersync init ~/sync-a
-./build/client/peersync peers show          # print A's fingerprint
-./build/client/peersync group create --folder ~/sync-a   # prints Group ID
-# copy the Group ID to machine B
-
-# --- Machine B ----------------------------------------------------
-export PEERSYNC_RENDEZVOUS_HOST='<RDV_IPV6>'
-export PEERSYNC_RENDEZVOUS_PORT=8000
-
-./build/client/peersync init ~/sync-b
-./build/client/peersync group join <GROUP_ID_FROM_A> --folder ~/sync-b
-
-# --- trust each other (out of band) -------------------------------
-# On A (add B's fingerprint):
-./build/client/peersync peers add --hex <PEER_B_FINGERPRINT>
-# On B (add A's fingerprint):
-./build/client/peersync peers add --hex <PEER_A_FINGERPRINT>
-
-# Optional: `peers export file` on one side, `peers add --file file` on the other.
-```
-
-### 2.1 Corresponding environment that matters
-
-| Variable | Default | Meaning |
-|----------|---------|---------|
-| `PEERSYNC_FOLDER` | – | default `--folder` path |
-| `PEERSYNC_CONFIG_DIR` | `~/.config/peersync` | where `identity.key` + `peers.trusted` live |
-| `PEERSYNC_RENDEZVOUS_HOST` | `::1` | **set this to the AWS IPv6** |
-| `PEERSYNC_RENDEZVOUS_PORT` | `8000` | rendezvous HTTP port |
-| `PEERSYNC_LISTEN_PORT` | `5000` | TCP port this peer listens on for sync |
-| `PEERSYNC_RELAY_HOST` | `::1` | IPv6 relay host |
-| `PEERSYNC_RELAY_PORT` | `9000` | relay port |
-
-Important:
-
-- **`identity.key` is your private Ed25519 key; it is never sent to the
-  rendezvous or relay.** It lives under `$PEERSYNC_CONFIG_DIR` with `0600`.
-- The trusted list is likewise under `PEERSYNC_CONFIG_DIR` (`peers.trusted`).
-  You must `peers add` the other peer's public key before starting.
-- The daemon registers `--listen-port` with the rendezvous so the other peer
-  can find you. Pick a distinct `PEERSYNC_LISTEN_PORT` per machine if they run
-  with the same OS user.
+The registry sees no file data; the Ed25519 signatures on every write protect
+against impersonation, so exposure is for availability only.
 
 ---
 
-## Part 3 — start and use
+## Part 2 — set up the two peers (config-driven)
+
+Each machine keeps its **own copy** of `peersync.conf` (one peer per file). The
+setup writes generated values (`PEER_ID`, `GROUP_ID`) back into it.
+
+Start from a copy of the template in the repo root. Adjust the path with
+`make setup CONF=/path/to/peer-a.conf`.
+
+### 2.1 Machine A (your laptop)
 
 ```sh
-# daemon (background) — resolves the group, connects, syncs
-./build/client/peersync start --folder ~/sync-a
-./build/client/peersync start --folder ~/sync-b
+cp peersync.conf peer-a.conf
 
-# watch logs
-tail -f ~/sync-a/.peersync/peersync.log
+# Edit peer-a.conf:
+#   RDV_HOST  = <RDV_IP64 from Part 1>        # REQUIRED — public IPv6 of the VM
+#   RDV_PORT  = 8000
+#   FOLDER    = <local folder, e.g. $HOME/Documents/sync-a>
+#   LISTEN_PORT = 5000                        # a port this laptop listens on
+#   CONFIG_DIR  = <optional>                  # leave empty on a single-user laptop
 
-# check state
-./build/client/peersync status --folder ~/sync-a
-
-# create files in one folder; they appear in the other
-echo hello > ~/sync-a/one.txt
-sleep 1
-cat ~/sync-b/one.txt
-
-# stop
-./build/client/peersync stop --folder ~/sync-a
-./build/client/peersync stop --folder ~/sync-b
+make setup                            # or: ./scripts/setup.sh setup peer-a.conf
 ```
 
-Rules (MVP):
+After the first run you will see output like:
 
-- A file you read/write is synced to the other peer whenever both are connected.
-- Deletions and renames propagate.
-- If the folder is deleted or modified by an unsynced third party, or the two
-  peers edit the same file while offline, a reconciliation happens on reconnect.
-  Deleted/renamed items are preserved so they don't reappear.
-- The `.peersync` directory inside the sync folder is local metadata. It is
-  never transferred and is hidden from the synced file set.
+```
+[setup] wrote GROUP_ID=deadbeefcafe... into peer-a.conf
+        paste this value into the other peer's peer-a.conf to let it join.
+[setup] done. FOLDER=... GROUP_ID=deadbeefcafe... PEER_ID=aa11...
+```
+
+`PEER_ID` is **this machine's** Ed25519 fingerprint — you will hand it to the
+other side so it can trust you.
+
+### 2.2 Machine B (the other laptop)
+
+Copy the **A config** over, then edit:
+
+```sh
+cp peersync.conf peer-b.conf
+# A gives you two values out of band (chat, QR, whatever):
+GROUP_ID=<the Group ID that make setup wrote on A>
+A_FP=<A's PEER_ID / fingerprint>
+
+# Edit peer-b.conf:
+#   RDV_HOST        = <RDV_IP64 from Part 1>
+#   RDV_PORT        = 8000
+#   FOLDER          = <local folder on B, e.g. $HOME/Documents/sync-b>
+#   LISTEN_PORT     = 5000                    # fine to reuse 5000 on a separate machine
+#   CONFIG_DIR      = <optional>
+#   PEER_FINGERPRINT = <A_FP>                  # trust A
+#   GROUP_ID        = <GROUP_ID>               # so setup JOINS A's group
+
+make setup
+```
+
+Because `GROUP_ID` is already set, `setup` joins A's group; because
+`PEER_FINGERPRINT` is set, it also trusts A.
+
+### 2.3 Trust B back (A must trust B too)
+
+B now knows A's fingerprint (it was pasted into B's config), but A does not yet
+know B's. Get B's fingerprint:
+
+```sh
+make setup                              # re-run on A with the field filled in
+# Edit peer-a.conf:  PEER_FINGERPRINT = <B's PEER_ID / fingerprint>
+make setup
+```
+
+`setup` is idempotent: the folder is not re-initialised, no new group is
+created, and the existing `peers add` is repeated (harmlessly). After this the
+two machines trust each other.
+
+Alternative to pasting fingerprints: on one side save yours with
+`peersync peers export bounce.txt` and import on the other with
+`peersync peers add --file bounce.txt`. This works offline and is a good way to
+verify the copy.
+
+### 2.4 Configuration reference (peersync.conf)
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `RDV_HOST` | – (required) | Global IPv6 of the rendezvous VM. **Not hardcoded.** |
+| `RDV_PORT` | `8000` | TCP port the rendezvous listens on |
+| `FOLDER` | – (required) | Local folder this machine keeps in sync |
+| `CONFIG_DIR` | `~/.config/peersync` | Where `identity.key` + `peers.trusted` live. Set a per-peer path if you ever run two peers as the same OS user. |
+| `LISTEN_PORT` | `5000` | TCP port this peer listens on for sync. Must differ per machine **only if the machines share an OS user or hostname**. |
+| `PEER_FINGERPRINT` | – | 64-hex public key of the peer you trust |
+| `RELAY_HOST` / `RELAY_PORT` | – / `9000` | Relay fallback (unused until token issuance exists) |
+| `PEER_ID` | written by setup | This machine's own fingerprint (do not edit) |
+| `GROUP_ID` | written by setup | Group id; if pre-filled, setup joins instead of creating |
+
+## Part 3 — start, watch, stop
+
+```sh
+make start      # or: ./scripts/setup.sh start peer-a.conf
+make status
+make stop
+```
+
+The daemon:
+
+1. registers this machine (its global IPv6 address, `LISTEN_PORT`, and
+   `PEER_ID`) with the rendezvous,
+2. asks the registry for the other peer in your group,
+3. opens a direct IPv6 TCP connection to the other peer,
+4. performs the signed X25519/Ed25519 handshake and starts the encrypted
+   message stream, then syncs.
+
+```sh
+# create a file on A; it appears on B within seconds
+echo hello > sync-a/one.txt
+sleep 1
+cat sync-b/one.txt
+
+tail -f sync-a/.peersync/peersync.log   # see what the daemon is doing
+make reset                              # clear generated ids to set up again
+```
+
+Deletions and renames propagate. If you edit the same file on both sides while
+offline, the reconciliation on reconnect keeps both sides' versions (nothing is
+silently lost).
 
 ---
 
@@ -211,21 +245,56 @@ peersync stop [--folder P]           Stop the daemon
 peersync --help                      Full help
 ```
 
-Use `--foreground` when debugging to keep output on the terminal instead of the
-log file.
+`peersync start --foreground` keeps output on the terminal instead of the log
+file — useful for debugging.
+
+Make targets (per `CONF`, default `peersync.conf`):
+
+```
+make setup   # fill peersync.conf, then run: make setup
+make start
+make stop
+make status
+make reset   # clear generated ids for a clean re-setup
+make clean   # remove the build directory
+```
 
 ---
 
-## Network expectations
+## Network expectations (read before you run this)
 
-Both peers must have **global IPv6 reachability** to each other (or both
-reachable via a relay once token issuance is added). The MVP does not do NAT
-traversal or hole punching. If you run both peers on one machine with public
-global IPv6 on the server, the direct path works. If a peer is behind a home
-router that blocks inbound, wait for the relay token endpoint.
+- **Rendezvous reachability:** both laptops must be able to reach the AWS VM's
+  global IPv6 (TCP 8000). That is the only reachability the rendezvous itself
+  needs.
+- **Peer-to-peer reachability:** the two laptops connect **directly** to each
+  other over IPv6. Each laptop must have a globally-routable IPv6 address
+  (2000::/3, not link-local) and neither NAT/firewall in between may block
+  inbound TCP to the peer's `LISTEN_PORT`. This is the normal situation when
+  both machines are on networks that hand out global IPv6. If either laptop is
+  behind a NAT that does not forward inbound, the direct path cannot work and
+  the MVP has no fallback: you need the relay token endpoint (not yet
+  implemented) before that will work.
+- There is no IPv4, no NAT traversal, no automatic port forwarding.
 
-A quick local sanity check that the registry is alive (from either peer):
+A quick check on each peer that the registry is alive (from the machine, not
+the settle has nothing to do with PeerSync — you need the registry to be
+reachable):
 
 ```sh
-curl -g http://[$PEERSYNC_RENDEZVOUS_HOST]:8000/group/<GROUP_ID>/peers
+curl -g "http://[$RDV_IPV6]:8000/"    # should respond 200
 ```
+
+---
+
+## Security notes
+
+- **`identity.key` is your private Ed25519 key.** It is never sent to the
+  rendezvous or relay; it stays under `$CONFIG_DIR` with mode `0600`. Make a
+  backup copy on each machine — losing it means the peer registers as a new
+  identity.
+- The trusted-peer list (`peers.trusted`) lives in the same config dir. You
+  must `peers add` the other peer's public key before both 	will start syncing.
+- The rendezvous is plain HTTP without TLS. It never sees file contents, hashes
+  (only filenames appear in the protocol), or private keys; its only job is to
+  store `peer_id -> (ipv6, port)` for group lookup. Signatures on every request
+  authenticate both the writer and the peer you connect to.
